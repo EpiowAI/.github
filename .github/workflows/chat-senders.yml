@@ -1,19 +1,3 @@
-# Reusable check: a change that adds a direct chat-API host outside the
-# action's allow-list fails. Chat messages go through Notify
-# (SylphxAI/cloud docs/adr/ADR-01M495XFM4158579XRYVC92M6S-notify-chat-channel.md);
-# the allow-list is owned by the action, so a consumer pins it and never
-# maintains a copy here.
-#
-# A consumer calls this from its own workflow, beside the jobs it aggregates
-# (the readme in ./README.md shows the caller):
-#
-#   jobs:
-#     chat-senders:
-#       uses: EpiowAI/.github/.github/workflows/chat-senders.yml@<sha>
-#
-# It is a separate workflow on purpose. A reusable workflow cannot be pinned
-# only for one of its jobs, and a consumer that pinned the whole of ci.yml
-# would stop receiving changes to every other job in it.
 name: Chat senders
 
 on:
@@ -24,20 +8,56 @@ permissions:
 
 jobs:
   chat-senders:
-    name: chat-senders
-    # GitHub's standard hosted runners are free on a public repository (this
-    # one), and this job only reads the diff: no repository-owned runner seat
-    # is spend on it.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          # The action diffs the change's added lines, so it needs the base
-          # commit; a shallow checkout has no merge base to compare with.
           fetch-depth: 0
-      - name: Added lines send chat through Notify
-        uses: SylphxAI/.github/.github/actions/chat-senders@5cfd55a41435cca8e4b7caf6506faf04ca08d200
-        with:
-          mode: fail
+      - name: Check added lines for direct chat API endpoints
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True, encoding='utf-8', errors='replace').strip('\n')
+
+          with open(os.environ['GITHUB_EVENT_PATH']) as f:
+              payload = json.load(f)
+          event = os.environ['GITHUB_EVENT_NAME']
+          head = os.environ['GITHUB_SHA']
+          if event == 'pull_request':
+              pr = payload['pull_request']
+              head = pr['head']['sha']
+              base = git('merge-base', pr['base']['sha'], head)
+          elif event == 'merge_group':
+              group = payload['merge_group']
+              base, head = group['base_sha'], group['head_sha']
+          else:
+              base = payload.get('before')
+              if not base or base == '0' * 40:
+                  base = git('rev-parse', f'{head}~1')
+
+          hosts = re.compile(r'api\.telegram\.org|hooks\.slack\.com|slack\.com/api/chat\.postMessage|discord(?:app)?\.com/api/webhooks', re.I)
+          exempt = re.compile(r'(^|/)(tests?|__tests__|__mocks__|fixtures|testdata|e2e)/|[._-](test|spec)\.[A-Za-z0-9]+$|(^|/)test_[^/]*\.py$|\.(md|mdx)$')
+          # The checker itself contains example endpoint names as patterns.
+          excluded = [':(exclude).github/workflows/chat-senders.yml'] if os.environ['GITHUB_REPOSITORY'] == 'EpiowAI/.github' else []
+          patch = git('diff', '--no-color', '--no-ext-diff', '--unified=0', base, head, '--', '.', *excluded)
+          file_header = ''
+          failures = 0
+          for line in patch.splitlines():
+              if line.startswith('diff --git '):
+                  file_header = ''
+              elif line.startswith('+++ ') and not file_header:
+                  file_header = line[4:].strip('"')
+              elif line.startswith('+') and file_header and not exempt.search(file_header):
+                  if hosts.search(line[1:]):
+                      failures += 1
+          if failures:
+              raise SystemExit(f'{failures} added line(s) reference direct chat API endpoints outside documentation or tests.')
+          print('No direct chat API endpoints in added lines outside documentation or tests.')
+          PY
