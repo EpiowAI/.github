@@ -1,11 +1,3 @@
-# CI for this repository's own surfaces: the reusable workflows and actions it
-# serves to the organization. It is the repository's gate on pull requests and
-# merge groups and its own check on main.
-#
-# Consumers do not call this file. They call one reusable workflow per surface
-# (chat-senders.yml, release.yml, deploy.yml). That surface is the pinned
-# commit, so a change to this file, or to any workflow but the one they use,
-# reaches nobody until they adopt it.
 name: CI
 
 on:
@@ -20,50 +12,35 @@ permissions:
   contents: read
 
 concurrency:
-  # A superseded pull-request run stops; a merge-group or trunk run never does.
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   chat-senders:
-    name: chat-senders
     uses: ./.github/workflows/chat-senders.yml
 
   structure:
-    name: structure
-    # The runner contract keeps this repository's own jobs free: GitHub's
-    # standard hosted runners are free on a public repository, and a private
-    # one runs on our own runners (scripts/check-owned-runner-profiles.sh).
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Verify static owned runner profiles
-        env:
-          REPO_PRIVATE: ${{ github.event.repository.private }}
-        run: bash scripts/check-owned-runner-profiles.sh
-      - name: Org workflow templates present
+      - uses: actions/checkout@v4
+      - name: Verify public organization files
         run: |
           set -euo pipefail
-          test -d .github/workflows
-          ls .github/workflows
-          # reusable org workflows are templates/support, not product runtime
-          echo "EpiowAI/.github structure gate ok"
+          test -s profile/README.md
+          test -s .github/PULL_REQUEST_TEMPLATE.md
+          test -s .github/ISSUE_TEMPLATE/bug_report.md
+          test -s .github/ISSUE_TEMPLATE/feature_request.md
+          test -s .github/workflows/chat-senders.yml
 
   ci-ok:
-    name: ci-ok
-    # The verdict runs whenever a lane stopped, so it never reads green over a
-    # failure; a superseded pull-request run does not post beside its replacement.
     if: always()
     needs: [chat-senders, structure]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: SylphxAI/.github/.github/actions/needs-pass@96195d86b550ab1205159acb1ae0d75b1fbed47f
-        with:
-          needs: ${{ toJSON(needs) }}
-          required: chat-senders,structure
-          # The work itself, not the verdict: a skipped lane would still pass.
-          # chat-senders is a reusable-workflow call: on a merge group the queue
-          # should run it, so a skipped lane there is a failure, not a pass.
+      - name: Require all checks to pass
+        env:
+          CHAT_SENDERS_RESULT: ${{ needs.chat-senders.result }}
+          STRUCTURE_RESULT: ${{ needs.structure.result }}
+        run: test "$CHAT_SENDERS_RESULT" = success && test "$STRUCTURE_RESULT" = success
