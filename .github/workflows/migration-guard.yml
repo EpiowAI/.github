@@ -1,0 +1,101 @@
+name: Migration guard
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Linux runner label with Python 3.11 or newer.
+        type: string
+        default: self-hosted
+      migration-directory:
+        description: Repository-relative directory for timestamped SQL migrations.
+        type: string
+        default: db/migrations
+
+permissions:
+  contents: read
+
+jobs:
+  migration-guard:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check new migration timestamps against the target branch
+        shell: bash
+        env:
+          MIGRATION_DIRECTORY: ${{ inputs.migration-directory }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def git(*args, input=None):
+              return subprocess.check_output(['git', '--literal-pathspecs', *args], input=input)
+
+          def paths(*args):
+              return [os.fsdecode(path) for path in git(*args).split(b'\0') if path]
+
+          directory = os.environ['MIGRATION_DIRECTORY'].rstrip('/')
+          if not directory or any(part in ('', '.', '..') for part in directory.split('/')):
+              raise SystemExit('Set migration-directory to a repository-relative directory.')
+          prefix = directory + '/'
+          head = os.environ['GITHUB_SHA']
+          event = os.environ['GITHUB_EVENT_NAME']
+          payload = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          if event == 'pull_request':
+              request = payload['pull_request']
+              target, head = request['base']['sha'], request['head']['sha']
+              base = git('merge-base', target, head).decode().strip()
+          elif event == 'merge_group':
+              target = base = payload['merge_group']['base_sha']
+              head = payload['merge_group']['head_sha']
+          elif event in ('push', 'workflow_dispatch'):
+              before = payload.get('before') if event == 'push' else None
+              if before and before != '0' * 40:
+                  target = base = before
+              else:
+                  parents = git('rev-list', '--parents', '-n', '1', head).decode().split()
+                  target = base = parents[1] if len(parents) > 1 else git(
+                      'hash-object', '-w', '-t', 'tree', '--stdin', input=b''
+                  ).decode().strip()
+          else:
+              raise SystemExit(f'Unsupported migration guard event: {event}')
+
+          changed = paths('diff', '--no-renames', '--name-only', '--diff-filter=AMT', '-z', base, head, '--')
+          problems = [f'{path!r}: do not commit a migration checksum file.' for path in changed
+                      if Path(path).name == 'atlas.sum']
+          pattern = re.compile(r'([0-9]{14})(?:[_-].+)?\.sql')
+          existing = paths('ls-tree', '-r', '--name-only', '-z', target, '--', directory)
+          latest = max((match[1] for path in existing if path.startswith(prefix)
+                        if (match := pattern.fullmatch(Path(path).name))), default='')
+          added = paths('diff', '--no-renames', '--name-only', '--diff-filter=A', '-z', base, head, '--', directory)
+          seen = set()
+          for path in added:
+              if not path.startswith(prefix) or not path.lower().endswith('.sql'):
+                  continue
+              match = pattern.fullmatch(Path(path).name)
+              try:
+                  if not match:
+                      raise ValueError
+                  version = match[1]
+                  datetime.datetime.strptime(version, '%Y%m%d%H%M%S')
+              except ValueError:
+                  problems.append(f'{path!r}: use a valid YYYYMMDDHHMMSS timestamp.')
+                  continue
+              if version in seen:
+                  problems.append(f'{path!r}: duplicate migration timestamp {version}.')
+              if version <= latest:
+                  problems.append(f'{path!r}: timestamp must be newer than {latest}; rebase and rename the unapplied migration.')
+              seen.add(version)
+          if problems:
+              raise SystemExit('\n'.join(problems))
+          print(f'Migration guard passed ({len(seen)} new SQL migrations).')
+          PY

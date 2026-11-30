@@ -1,0 +1,104 @@
+name: Stack conformance
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Linux runner label with Python 3.11 or newer.
+        type: string
+        default: self-hosted
+      fixture-paths:
+        description: Newline-separated Git pathspecs for browser test fixtures.
+        type: string
+        default: |
+          :(glob)**/e2e/**
+          :(glob)**/playwright/**
+          :(glob)**/fixtures/**
+      allowed-environment:
+        description: Newline-separated environment variable names declared by the caller.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  stack-conformance:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check new environment reads in browser test fixtures
+        shell: bash
+        env:
+          FIXTURE_PATHS: ${{ inputs.fixture-paths }}
+          ALLOWED_ENVIRONMENT: ${{ inputs.allowed-environment }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def git(*args, input=None):
+              return subprocess.check_output(['git', '-c', 'color.ui=false', *args], input=input)
+
+          def lines(name):
+              return [line.strip() for line in os.environ[name].splitlines() if line.strip()]
+
+          paths = lines('FIXTURE_PATHS')
+          if not paths:
+              raise SystemExit('Set at least one fixture pathspec.')
+          allowed = set(lines('ALLOWED_ENVIRONMENT'))
+          if any(not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name) for name in allowed):
+              raise SystemExit('List one environment variable name per line.')
+
+          head = os.environ['GITHUB_SHA']
+          event = os.environ['GITHUB_EVENT_NAME']
+          payload = json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          if event == 'pull_request':
+              request = payload['pull_request']
+              head = request['head']['sha']
+              base = git('merge-base', request['base']['sha'], head).decode().strip()
+          elif event == 'merge_group':
+              group = payload['merge_group']
+              base, head = group['base_sha'], group['head_sha']
+          elif event in ('push', 'workflow_dispatch'):
+              base = payload.get('before') if event == 'push' else None
+              if not base or base == '0' * 40:
+                  parents = git('rev-list', '--parents', '-n', '1', head).decode().split()
+                  base = parents[1] if len(parents) > 1 else git(
+                      'hash-object', '-w', '-t', 'tree', '--stdin', input=b''
+                  ).decode().strip()
+          else:
+              raise SystemExit(f'Unsupported stack conformance event: {event}')
+
+          changed = git('diff', '--no-renames', '--name-only', '--diff-filter=AMT', '-z', base, head, '--', *paths)
+          env_read = re.compile(r'''\bprocess\s*\.\s*env\s*(?:\.\s*([\w$]+)|\[\s*(['"])([\w$]+)\2\s*\])''', re.ASCII)
+          problems = []
+          for raw_path in filter(None, changed.split(b'\0')):
+              path = os.fsdecode(raw_path)
+              if not re.search(r'\.(?:[cm]?[jt]s|[jt]sx)$', path):
+                  continue
+              diff = git('--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames',
+                         '--text', '--unified=0', base, head, '--', path).decode('utf-8', errors='replace')
+              number = None
+              for line in diff.split('\n'):
+                  hunk = re.match(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@', line)
+                  if hunk:
+                      number = int(hunk[1])
+                  elif number is not None and line.startswith(('+', ' ')):
+                      if line.startswith('+') and not line[1:].lstrip().startswith(('//', '*')):
+                          for match in env_read.finditer(line[1:]):
+                              name = match[1] or match[3]
+                              if name not in allowed:
+                                  problems.append(f'{path!r}:{number}: {name} is not declared; pass an explicit option or declare it.')
+                      number += 1
+          if problems:
+              raise SystemExit('\n'.join(problems))
+          print('No new undeclared environment reads in browser test fixtures.')
+          PY
