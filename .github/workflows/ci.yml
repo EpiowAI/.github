@@ -17,13 +17,22 @@ concurrency:
 
 jobs:
   chat-senders:
-    uses: ./.github/workflows/chat-senders.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: SylphxAI/.github/.github/actions/chat-senders@main
 
   structure:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - uses: SylphxAI/.github/.github/actions/workflow-lint@main
+        with:
+          contract-mode: enforce
       - name: Verify public organization files
         run: |
           set -euo pipefail
@@ -31,7 +40,6 @@ jobs:
           test -s .github/PULL_REQUEST_TEMPLATE.md
           test -s .github/ISSUE_TEMPLATE/bug_report.md
           test -s .github/ISSUE_TEMPLATE/feature_request.md
-          test -s .github/workflows/chat-senders.yml
 
   ci-ok:
     if: always()
